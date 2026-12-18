@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1220"><title>Nobitex Radar Pro</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+ <div class="brand"><div class="logo">NR</div><div><h1>Nobitex Radar <span>PRO</span></h1><small>اسکنر هوشمند معاملات کوتاه‌مدت</small></div></div>
+ <div class="top-actions"><span id="live" class="pill">در انتظار اتصال</span><button id="scanBtn" class="primary">اسکن همین الان</button></div>
+</header>
+<main>
+ <section class="intro"><div><h2>فرصت‌های نوسان‌گیری بازار</h2><p>تحلیل دوره‌ای بازارهای تومانی و تتری نوبیتکس · بازه اسکن ۱۰ دقیقه</p></div><div class="updated">آخرین بررسی: <b id="lastScan">—</b></div></section>
+ <section class="stats">
+  <article><small>کل بازارهای شناسایی‌شده</small><strong id="marketCount">—</strong></article>
+  <article><small>بازارهای تحلیل‌شده</small><strong id="analysedCount">—</strong></article>
+  <article><small>فرصت‌های امتیاز ۷۰+</small><strong id="strongCount">—</strong></article>
+  <article><small>چرخه بعدی اسکن</small><strong id="nextScan">۱۰:۰۰</strong></article>
+ </section>
+ <section class="filters">
+  <input id="search" placeholder="جستجوی نماد مثل BTC یا ETH">
+  <select id="quote"><option value="">همه بازارها</option><option value="USDT">بازار تتری</option><option value="IRT">بازار تومانی</option></select>
+  <select id="minScore"><option value="0">همه امتیازها</option><option value="60">۶۰ به بالا</option><option value="70" selected>۷۰ به بالا</option><option value="80">۸۰ به بالا</option></select>
+  <label class="auto"><input type="checkbox" id="autoRefresh" checked> به‌روزرسانی خودکار صفحه</label>
+ </section>
+ <section class="panel">
+  <div class="panel-head"><div><h3>رتبه‌بندی فرصت‌ها</h3><p>امتیاز بر اساس بازده بالقوه، ریسک، روند، مومنتوم، حجم و نقدشوندگی</p></div><span id="rowCount" class="muted">۰ مورد</span></div>
+  <div class="table-wrap"><table><thead><tr><th>ارز / بازار</th><th>امتیاز ریسک‌تعدیل‌شده</th><th>قیمت</th><th>ورود پیشنهادی</th><th>حد ضرر</th><th>هدف ۱</th><th>بازده بالقوه</th><th>ریسک</th><th>جزئیات</th></tr></thead><tbody id="rows"><tr><td colspan="9" class="empty">در حال دریافت داده‌های بازار…</td></tr></tbody></table></div>
+ </section>
+ <section class="disclaimer"><b>توجه:</b> امتیاز، برآورد الگوریتمی است و احتمال قطعی سود نیست. داده بنیادی در این نسخه از شاخص‌های عمومی بازار جهانی CoinGecko برای ارزهای قابل‌تطبیق استفاده می‌کند؛ برای ارزهای بدون داده، امتیاز بنیادی خنثی و با وزن محدود لحاظ می‌شود. هیچ سفارش خرید یا فروشی ثبت نمی‌شود.</section>
+ <section id="detail" class="detail hidden"></section>
+ <footer>نسخه 1.0.0 · داده بازار: API عمومی نوبیتکس · اسکن خودکار روی سرور فعال می‌ماند.</footer>
+</main>
+<script src="/static/app.js"></script>
+</body></html>
