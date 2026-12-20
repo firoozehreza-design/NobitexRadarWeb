@@ -122,7 +122,7 @@ async def orderbook(client, symbol):
     try:
         async with asyncio.timeout(15):
             data = await get_json(
-                client, BASE + "/v2/orderbook/" + symbol
+                client, BASE + "/v3/orderbook/" + symbol
             )
 
         if not isinstance(data, dict) or data.get("status") != "ok":
