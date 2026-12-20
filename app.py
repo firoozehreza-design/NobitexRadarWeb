@@ -16,7 +16,10 @@ from fastapi.staticfiles import StaticFiles
 BASE = "https://apiv2.nobitex.ir"
 CG = "https://api.coingecko.com/api/v3"
 DB_PATH = os.getenv("RADAR_DB", "radar.db")
-SCAN_INTERVAL = max(60, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
+SCAN_INTERVAL = max(600, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
+
+MAX_CANDIDATES = 20
+OHLC_GAP = 1.1
 
 COINS = {
     "btc": "bitcoin", "eth": "ethereum", "bnb": "binancecoin",
@@ -33,12 +36,21 @@ COINS = {
     "render": "render-token", "fet": "artificial-superintelligence-alliance"
 }
 
+STABLES = {
+    "usdt", "usdc", "dai", "busd", "tusd", "usde",
+    "fdusd", "usdp", "eurc"
+}
+
+ohlc_lock = asyncio.Lock()
+next_ohlc_time = 0.0
+
 
 def db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA busy_timeout=30000")
+
     con.execute("""
     CREATE TABLE IF NOT EXISTS scans(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,76 +78,106 @@ def db():
       rsi REAL,
       change24 REAL,
       change30m REAL,
-      volume_ratio REAL
+      volume_ratio REAL,
+      trend_1h REAL DEFAULT 50,
+      trend_4h REAL DEFAULT 50,
+      trend_1d REAL DEFAULT 50,
+      structure_score REAL DEFAULT 50,
+      risk_control REAL DEFAULT 50,
+      daily_change REAL DEFAULT 0
     )
     """)
-    columns = {x[1] for x in con.execute("PRAGMA table_info(scans)").fetchall()}
-    for name, kind in [
-        ("depth_score", "REAL DEFAULT 0"),
-        ("orderbook_depth", "REAL DEFAULT 0"),
-        ("interest_score", "REAL DEFAULT 50"),
-        ("rsi", "REAL"),
-        ("change24", "REAL"),
-        ("change30m", "REAL"),
-        ("volume_ratio", "REAL")
-    ]:
+
+    columns = {
+        x[1] for x in
+        con.execute("PRAGMA table_info(scans)").fetchall()
+    }
+
+    migrations = {
+        "depth_score": "REAL DEFAULT 0",
+        "orderbook_depth": "REAL DEFAULT 0",
+        "interest_score": "REAL DEFAULT 50",
+        "rsi": "REAL",
+        "change24": "REAL",
+        "change30m": "REAL",
+        "volume_ratio": "REAL",
+        "trend_1h": "REAL DEFAULT 50",
+        "trend_4h": "REAL DEFAULT 50",
+        "trend_1d": "REAL DEFAULT 50",
+        "structure_score": "REAL DEFAULT 50",
+        "risk_control": "REAL DEFAULT 50",
+        "daily_change": "REAL DEFAULT 0"
+    }
+
+    for name, kind in migrations.items():
         if name not in columns:
-            con.execute(f"ALTER TABLE scans ADD COLUMN {name} {kind}")
+            con.execute(
+                f"ALTER TABLE scans ADD COLUMN {name} {kind}"
+            )
+
     con.execute("CREATE INDEX IF NOT EXISTS idx_scans_ts ON scans(ts)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_scans_symbol_ts ON scans(symbol,ts)")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scans_symbol_ts ON scans(symbol,ts)"
+    )
     con.commit()
     return con
 
 
 def num(x, default=0.0):
     try:
-        value = float(x)
-        return value if math.isfinite(value) else default
+        v = float(x)
+        return v if math.isfinite(v) else default
     except (TypeError, ValueError, OverflowError):
         return default
 
 
-def clamp(value, low, high):
-    return max(low, min(high, value))
+def clamp(x, low, high):
+    return max(low, min(high, x))
 
 
 def ema(values, period):
     if len(values) < period or period <= 0:
         return None
+
     k = 2.0 / (period + 1.0)
     result = sum(values[:period]) / period
+
     for value in values[period:]:
         result = value * k + result * (1.0 - k)
+
     return result
 
 
 def rsi(values, period=14):
-    """Wilder RSI; returns neutral 50 when the series has no movement."""
     if len(values) <= period:
         return 50.0
-    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    gains = [max(change, 0.0) for change in changes]
-    losses = [max(-change, 0.0) for change in changes]
+
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [max(x, 0.0) for x in changes]
+    losses = [max(-x, 0.0) for x in changes]
+
     avg_gain = sum(gains[:period]) / period
     avg_loss = sum(losses[:period]) / period
+
     for i in range(period, len(changes)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
+
     if avg_gain == 0 and avg_loss == 0:
         return 50.0
     if avg_loss == 0:
         return 100.0
+
     rs = avg_gain / avg_loss
     return 100.0 - 100.0 / (1.0 + rs)
-
-
-async def get_json(client, url, params=None):
-    try:
-        response = await client.get(url, params=params, timeout=20)
-        response.raise_for_status()
-        return response.json()
-    except (httpx.HTTPError, ValueError):
-        return None
 
 
 def market_parts(key):
@@ -146,217 +188,509 @@ def market_parts(key):
 
 
 def quote_group(quote):
-    # Nobitex's rls quote is Rial; USDT and other quote assets stay separate.
-    return "rls" if str(quote).lower() in ("rls", "irt") else str(quote).lower()
+    if str(quote).lower() in ("rls", "irt"):
+        return "rls"
+    return str(quote).lower()
 
 
 def api_symbol(key):
     parts = market_parts(key)
     if not parts:
         return None
+
     base, quote = parts
-    suffix = "IRT" if quote_group(quote) == "rls" else quote.upper()
+    suffix = (
+        "IRT" if quote_group(quote) == "rls"
+        else quote.upper()
+    )
     return base.upper() + suffix
 
 
 def percentile_score_map(items, value_getter, floor=20.0):
-    """Rank values only against markets sharing the same quote currency."""
     groups = {}
+
     for key, quote, item in items:
-        value = num(value_getter(item), 0.0)
+        value = num(value_getter(item))
         if value > 0:
-            groups.setdefault(quote_group(quote), []).append((key, value))
+            groups.setdefault(
+                quote_group(quote), []
+            ).append((key, value))
 
     output = {}
-    for group_items in groups.values():
-        ordered = sorted(group_items, key=lambda pair: pair[1])
+
+    for group in groups.values():
+        ordered = sorted(group, key=lambda x: x[1])
         count = len(ordered)
         i = 0
+
         while i < count:
             j = i + 1
-            while j < count and ordered[j][1] == ordered[i][1]:
+
+            while (
+                j < count
+                and ordered[j][1] == ordered[i][1]
+            ):
                 j += 1
-            average_rank = (i + j - 1) / 2.0
-            pct = 0.5 if count == 1 else average_rank / (count - 1)
+
+            rank = (i + j - 1) / 2.0
+            pct = 0.5 if count == 1 else rank / (count - 1)
             score = floor + (100.0 - floor) * pct
+
             for k in range(i, j):
                 output[ordered[k][0]] = round(score, 1)
+
             i = j
+
     return output
+
+
+async def get_json(client, url, params=None):
+    try:
+        response = await client.get(
+            url, params=params, timeout=20
+        )
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 def parse_orderbook(data):
     if not isinstance(data, dict):
-        return {"score": 0.0, "depth": 0.0, "available": False}
-    bids_raw = data.get("bids") or []
-    asks_raw = data.get("asks") or []
-    bids = [(num(x[0]), num(x[1])) for x in bids_raw
-            if isinstance(x, (list, tuple)) and len(x) >= 2
-            and num(x[0]) > 0 and num(x[1]) > 0]
-    asks = [(num(x[0]), num(x[1])) for x in asks_raw
-            if isinstance(x, (list, tuple)) and len(x) >= 2
-            and num(x[0]) > 0 and num(x[1]) > 0]
+        return {
+            "score": 0.0,
+            "depth": 0.0,
+            "available": False
+        }
+
+    bids = [
+        (num(x[0]), num(x[1]))
+        for x in data.get("bids", [])
+        if isinstance(x, (list, tuple))
+        and len(x) >= 2
+        and num(x[0]) > 0
+        and num(x[1]) > 0
+    ]
+
+    asks = [
+        (num(x[0]), num(x[1]))
+        for x in data.get("asks", [])
+        if isinstance(x, (list, tuple))
+        and len(x) >= 2
+        and num(x[0]) > 0
+        and num(x[1]) > 0
+    ]
+
     if not bids or not asks:
-        return {"score": 0.0, "depth": 0.0, "available": False}
+        return {
+            "score": 0.0,
+            "depth": 0.0,
+            "available": False
+        }
 
-    best_bid = max(price for price, _ in bids)
-    best_ask = min(price for price, _ in asks)
+    best_bid = max(x[0] for x in bids)
+    best_ask = min(x[0] for x in asks)
+
     mid = (best_bid + best_ask) / 2.0
-    if mid <= 0 or best_ask < best_bid:
-        return {"score": 0.0, "depth": 0.0, "available": False}
 
-    buy_depth = sum(price * amount for price, amount in bids if price >= mid * 0.99)
-    sell_depth = sum(price * amount for price, amount in asks if price <= mid * 1.01)
+    if mid <= 0 or best_ask < best_bid:
+        return {
+            "score": 0.0,
+            "depth": 0.0,
+            "available": False
+        }
+
+    buy_depth = sum(
+        p * q for p, q in bids
+        if p >= mid * 0.99
+    )
+
+    sell_depth = sum(
+        p * q for p, q in asks
+        if p <= mid * 1.01
+    )
+
     total = buy_depth + sell_depth
+
     if total <= 0:
-        return {"score": 0.0, "depth": 0.0, "available": False}
+        return {
+            "score": 0.0,
+            "depth": 0.0,
+            "available": False
+        }
+
     imbalance = (buy_depth - sell_depth) / total
-    raw_score = clamp(50.0 + math.log10(max(total, 1.0)) * 8.0 + imbalance * 10.0, 0, 100)
+
     return {
-        "score": round(raw_score, 1),
+        "score": 50.0,
         "depth": round(total, 2),
-        "buy_depth": round(buy_depth, 2),
-        "sell_depth": round(sell_depth, 2),
         "imbalance": round(imbalance, 4),
         "available": True
     }
 
 
-def analyse(symbol, stat, candles, fund):
-    closes = candles["c"]
-    highs = candles["h"]
+async def get_candles(client, symbol, resolution, countback=220):
+    global next_ohlc_time
+
+    params = {
+        "symbol": symbol,
+        "resolution": str(resolution),
+        "to": int(time.time()),
+        "countback": countback
+    }
+
+    # تمام درخواست‌های OHLC از یک صف عبور می‌کنند.
+    # فاصله شروع درخواست‌ها حداقل ۱.۱ ثانیه است.
+    async with ohlc_lock:
+        wait = max(
+            0.0,
+            next_ohlc_time - time.monotonic()
+        )
+
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        next_ohlc_time = time.monotonic() + OHLC_GAP
+
+        try:
+            response = await client.get(
+                BASE + "/market/udf/history",
+                params=params,
+                timeout=25
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, str(exc)[:180]
+
+    if not isinstance(data, dict) or data.get("s") != "ok":
+        return None, "داده کندل موجود نیست"
+
+    required = ("c", "h", "l", "v")
+
+    if not all(
+        isinstance(data.get(k), list)
+        for k in required
+    ):
+        return None, "ساختار کندل نامعتبر است"
+
+    n = min(len(data[k]) for k in required)
+
+    if n < 60:
+        return None, f"تعداد کندل کافی نیست: {n}"
+
+    rows = []
+
+    for i in range(n):
+        c = num(data["c"][i], float("nan"))
+        h = num(data["h"][i], float("nan"))
+        low = num(data["l"][i], float("nan"))
+        v = num(data["v"][i], float("nan"))
+
+        if (
+            all(math.isfinite(x) for x in (c, h, low, v))
+            and c > 0
+            and h > 0
+            and low > 0
+            and h >= low
+            and v >= 0
+        ):
+            rows.append((c, h, low, v))
+
+    if len(rows) < 60:
+        return None, "کندل معتبر کافی نیست"
+
+    return {
+        "c": [x[0] for x in rows],
+        "h": [x[1] for x in rows],
+        "l": [x[2] for x in rows],
+        "v": [x[3] for x in rows]
+    }, None
+
+
+def timeframe_metrics(candles):
+    c = candles["c"]
+    h = candles["h"]
     lows = candles["l"]
-    volumes = candles["v"]
-    if len(closes) < 60 or closes[-1] <= 0:
+    v = candles["v"]
+
+    price = c[-1]
+
+    e20 = ema(c, 20)
+    e50 = ema(c, 50)
+    e200 = ema(c, 200)
+
+    if e20 is None or e50 is None or e200 is None:
         return None
 
-    price = closes[-1]
-    e20 = ema(closes, 20)
-    e50 = ema(closes, 50)
-    e200 = ema(closes, min(200, len(closes)))
-    r = rsi(closes)
+    trend = 50.0
+    trend += 18 if price > e20 else -12
+    trend += 17 if e20 > e50 else -12
+    trend += 15 if e50 > e200 else -12
+    trend = clamp(trend, 0, 100)
 
-    # 5-minute candles: six intervals represent 30 minutes, not six hours.
-    ret30m = (price / closes[-7] - 1.0) * 100.0 if closes[-7] > 0 else 0.0
-    day_change = num(stat.get("dayChange"), 0.0)
-    ret24 = day_change
+    ret6 = (
+        (price / c[-7] - 1) * 100
+        if c[-7] > 0 else 0
+    )
 
-    recent_volumes = volumes[-20:]
-    avgvol = sum(recent_volumes) / max(1, len(recent_volumes))
-    volratio = volumes[-1] / avgvol if avgvol > 0 else 1.0
+    ret24 = (
+        (price / c[-25] - 1) * 100
+        if len(c) >= 25 and c[-25] > 0
+        else 0
+    )
 
-    true_ranges = []
-    for i in range(max(1, len(closes) - 14), len(closes)):
-        true_ranges.append(max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1])
+    recent_vol = sum(v[-20:]) / max(1, len(v[-20:]))
+    volume_ratio = v[-1] / recent_vol if recent_vol > 0 else 1.0
+
+    ranges = []
+
+    for i in range(max(1, len(c) - 14), len(c)):
+        ranges.append(max(
+            h[i] - lows[i],
+            abs(h[i] - c[i - 1]),
+            abs(lows[i] - c[i - 1])
         ))
-    atr = sum(true_ranges) / len(true_ranges) if true_ranges else price * 0.02
+
+    atr = (
+        sum(ranges) / len(ranges)
+        if ranges else price * 0.02
+    )
+
     atr = max(atr, price * 0.001)
     atr_pct = atr / price * 100.0
 
-    trend = 50.0
-    if e20 is not None and e50 is not None and e200 is not None:
-        trend += 12 if price > e20 else -8
-        trend += 10 if e20 > e50 else -7
-        trend += 8 if e50 > e200 else -6
-    trend = clamp(trend, 0, 100)
+    return {
+        "price": price,
+        "ema20": e20,
+        "ema50": e50,
+        "ema200": e200,
+        "trend": trend,
+        "rsi": rsi(c),
+        "ret6": ret6,
+        "ret24": ret24,
+        "volume_ratio": volume_ratio,
+        "atr": atr,
+        "atr_pct": atr_pct,
+        "highs": h,
+        "lows": lows,
+        "closes": c
+    }
 
-    macd_pct = 0.0
-    ema12, ema26 = ema(closes, 12), ema(closes, 26)
-    if ema12 is not None and ema26 is not None:
-        macd_pct = (ema12 - ema26) / price * 100.0
 
-    momentum = 50.0 + clamp(ret30m * 3.0, -20, 20)
-    momentum += clamp(macd_pct * 4.0, -12, 12)
+def analyse_multiday(
+    symbol,
+    stat,
+    one_hour,
+    four_hour,
+    daily,
+    book,
+    liquidity_score,
+    fundamental
+):
+    h1 = timeframe_metrics(one_hour)
+    h4 = timeframe_metrics(four_hour)
+    d1 = timeframe_metrics(daily)
+
+    if not h1 or not h4 or not d1:
+        return None
+
+    price = h1["price"]
+
+    # قیمت آخرین کندل تایم‌فریم‌ها باید نزدیک باشد.
+    if price <= 0 or h4["price"] <= 0 or d1["price"] <= 0:
+        return None
+
+    difference = abs(price / h4["price"] - 1) * 100
+
+    if difference > 5:
+        return None
+
+    # ساختار بازار بر پایه حمایت و مقاومت ۴ ساعته
+    recent_highs = h4["highs"][-30:-1]
+    recent_lows = h4["lows"][-30:-1]
+
+    if not recent_highs or not recent_lows:
+        return None
+
+    resistance = max(recent_highs)
+    support = min(recent_lows)
+
+    if resistance <= support or support <= 0:
+        return None
+
+    support_distance = (price - support) / price * 100
+    resistance_distance = (resistance - price) / price * 100
+
+    structure = 50.0
+
+    if price > h4["ema20"]:
+        structure += 15
+    if h4["ema20"] > h4["ema50"]:
+        structure += 12
+    if price > support:
+        structure += 8
+    if resistance_distance > 1:
+        structure += 5
+
+    if support_distance > 12:
+        structure -= 12
+
+    if resistance_distance < 1:
+        structure -= 12
+
+    structure = clamp(structure, 0, 100)
+
+    # مومنتوم یک‌ساعته؛ از جهش‌های غیرعادی امتیاز کم می‌شود.
+    momentum = 50 + clamp(h1["ret6"] * 3, -20, 20)
+
+    if h1["ret6"] > 8:
+        momentum -= 15
+
+    if h1["rsi"] > 76:
+        momentum -= 15
+    elif 48 <= h1["rsi"] <= 68:
+        momentum += 10
+    elif h1["rsi"] < 35:
+        momentum -= 10
+
     momentum = clamp(momentum, 0, 100)
 
-    rsi_score = (
-        100 if 48 <= r <= 67 else
-        65 if 40 <= r < 48 or 67 < r <= 74 else 25
+    volume_score = clamp(
+        45 + (h1["volume_ratio"] - 1) * 22,
+        15,
+        100
     )
 
-    volume_score = clamp(45.0 + max(0.0, volratio - 1.0) * 25.0, 0, 100)
-    if volratio < 1.0:
-        volume_score = max(15.0, 45.0 - (1.0 - volratio) * 40.0)
+    depth = num(book.get("depth"))
+    depth_score = num(book.get("score"))
 
-    liquidity_score = num(stat.get("_liquidity_score"), 0.0)
-    book = stat.get("_book", {})
-    depth = num(book.get("depth"), 0.0)
-    depth_score = num(book.get("score"), 0.0) if book.get("available") and depth > 0 else 0.0
-
-    fundamental_score = num(fund.get("score"), 50.0)
-    local_interest = clamp(
-        50.0
-        + clamp((volratio - 1.0) * 15.0, -20, 25)
-        + clamp(day_change * 0.6, -18, 18)
-        + clamp((liquidity_score - 50.0) * 0.15, -7.5, 7.5),
-        0, 100
+    interest_local = clamp(
+        50
+        + clamp((h1["volume_ratio"] - 1) * 15, -20, 25)
+        + clamp(h1["ret24"] * 0.5, -15, 15)
+        + clamp((liquidity_score - 50) * 0.15, -7, 7),
+        0,
+        100
     )
-    cg_interest = fund.get("interest_score")
-    if cg_interest is not None:
-        interest_score = 0.65 * local_interest + 0.35 * clamp(num(cg_interest, 50), 0, 100)
+
+    external_interest = fundamental.get("interest_score")
+
+    if external_interest is not None:
+        interest = (
+            interest_local * 0.65
+            + clamp(num(external_interest), 0, 100) * 0.35
+        )
     else:
-        interest_score = local_interest
-    interest_score = clamp(interest_score, 0, 100)
+        interest = interest_local
 
-    risk_penalty = (
-        min(25.0, max(0.0, atr_pct - 2.0) * 3.0)
-        + max(0.0, 35.0 - liquidity_score) * 0.20
-        + max(0.0, 35.0 - depth_score) * 0.20
+    # کنترل ریسک بر پایه ATR چهار ساعته
+    atr_pct = h4["atr_pct"]
+
+    risk_control = clamp(
+        100
+        - max(0, atr_pct - 2) * 8
+        - max(0, 35 - liquidity_score) * 0.5
+        - max(0, 35 - depth_score) * 0.5,
+        0,
+        100
     )
 
+    # افت شدید روزانه جریمه می‌شود.
+    daily_change = num(stat.get("dayChange"))
+
+    daily_penalty = 0.0
+
+    if daily_change < -12:
+        daily_penalty = min(18, abs(daily_change + 12) * 1.5)
+
+    # روند چندروزه وزن اصلی امتیاز است.
     score = (
-        trend * 0.20
-        + momentum * 0.15
-        + rsi_score * 0.08
-        + volume_score * 0.12
-        + liquidity_score * 0.12
-        + depth_score * 0.15
-        + interest_score * 0.13
-        + fundamental_score * 0.05
-        - risk_penalty
+        h4["trend"] * 0.30
+        + d1["trend"] * 0.20
+        + structure * 0.15
+        + momentum * 0.10
+        + volume_score * 0.10
+        + liquidity_score * 0.05
+        + depth_score * 0.05
+        + interest * 0.05
+        - daily_penalty
     )
+
     score = clamp(score, 0, 100)
 
-    entry_low = max(price * 0.5, price - atr * 0.35)
+    # جلوگیری از امتیاز بالای روندهای نزولی
+    if h4["trend"] < 45:
+        score = min(score, 55)
+
+    if d1["trend"] < 40:
+        score = min(score, 58)
+
+    # ورود نزدیک قیمت و بر اساس ATR چهار ساعته
+    atr = h4["atr"]
+
+    entry_low = max(price - atr * 0.30, price * 0.5)
     entry_high = price + atr * 0.10
-    stop = max(price * 0.01, entry_low - atr * 1.25)
-    unit_risk = max(entry_high - stop, price * 0.001)
-    risk_pct = unit_risk / price * 100.0
+
+    stop = max(
+        price * 0.01,
+        entry_low - atr * 1.5
+    )
+
+    unit_risk = max(
+        entry_high - stop,
+        price * 0.001
+    )
+
     target1 = entry_high + unit_risk * 1.5
     target2 = entry_high + unit_risk * 2.3
-    expected_pct = (target1 / entry_high - 1.0) * 100.0 if entry_high > 0 else 0.0
+
+    risk_pct = unit_risk / price * 100
+    expected_pct = (
+        (target1 / entry_high - 1) * 100
+    )
 
     reasons = []
-    if e20 is not None and price > e20:
-        reasons.append("قیمت بالاتر از EMA20")
-    if e20 is not None and e50 is not None and e20 > e50:
-        reasons.append("روند صعودی EMA20/50")
-    if macd_pct > 0:
-        reasons.append("MACD مثبت")
-    if 48 <= r <= 67:
-        reasons.append("RSI مناسب")
-    if volratio >= 1.5:
-        reasons.append("افزایش حجم معاملات")
-    if depth_score >= 65:
-        reasons.append("عمق مناسب سفارشات بازار")
-    if interest_score >= 65:
-        reasons.append("توجه معاملاتی بالاتر از میانگین")
-    if r > 76:
-        score = max(0.0, score - 12.0)
-        reasons.append("هشدار بیش خرید")
-    if ret30m > 12:
-        score = max(0.0, score - 10.0)
-        reasons.append("هشدار جهش شدید قیمت در ۳۰ دقیقه")
-    if not reasons:
-        reasons.append("نشانه صعودی قوی کافی نیست")
 
-    confidence = "بالا" if score >= 82 else ("متوسط" if score >= 68 else "پایین")
+    if h4["trend"] >= 65:
+        reasons.append("روند چهار ساعته صعودی")
+
+    if d1["trend"] >= 60:
+        reasons.append("روند روزانه مثبت")
+
+    if structure >= 65:
+        reasons.append("ساختار تکنیکال مناسب")
+
+    if h1["volume_ratio"] >= 1.5:
+        reasons.append("افزایش حجم معاملات")
+
+    if depth_score >= 65:
+        reasons.append("عمق مناسب سفارشات")
+
+    if liquidity_score >= 65:
+        reasons.append("نقدشوندگی مناسب")
+
+    if interest >= 65:
+        reasons.append("توجه معاملاتی مناسب")
+
+    if daily_penalty > 0:
+        reasons.append("هشدار افت شدید روزانه")
+
+    if h1["rsi"] > 76:
+        reasons.append("هشدار بیش خرید")
+
+    if not reasons:
+        reasons.append("نشانه صعودی کافی مشاهده نشد")
+
+    confidence = (
+        "بالا" if score >= 78
+        else "متوسط" if score >= 65
+        else "پایین"
+    )
+
     return {
         "symbol": symbol,
-        "price": price,
+        "price": round(price, 8),
         "score": round(score, 1),
         "expected_pct": round(expected_pct, 2),
         "risk_pct": round(risk_pct, 2),
@@ -367,219 +701,384 @@ def analyse(symbol, stat, candles, fund):
         "target2": round(target2, 8),
         "confidence": confidence,
         "reasons": reasons,
-        "technical": round((trend + momentum + rsi_score + volume_score) / 4.0, 1),
-        "fundamental": round(fundamental_score, 1),
+        "technical": round(
+            (h1["trend"] + h4["trend"] + d1["trend"]) / 3,
+            1
+        ),
+        "fundamental": round(
+            num(fundamental.get("score"), 50), 1
+        ),
         "liquidity": round(liquidity_score, 1),
         "depth_score": round(depth_score, 1),
         "orderbook_depth": round(depth, 2),
-        "interest_score": round(interest_score, 1),
-        "rsi": round(r, 1),
-        "change24": round(ret24, 2),
-        "change30m": round(ret30m, 2),
-        "volume_ratio": round(volratio, 2)
+        "interest_score": round(interest, 1),
+        "rsi": round(h1["rsi"], 1),
+        "change24": round(daily_change, 2),
+        "change30m": round(h1["ret6"], 2),
+        "volume_ratio": round(h1["volume_ratio"], 2),
+        "trend_1h": round(h1["trend"], 1),
+        "trend_4h": round(h4["trend"], 1),
+        "trend_1d": round(d1["trend"], 1),
+        "structure_score": round(structure, 1),
+        "risk_control": round(risk_control, 1),
+        "daily_change": round(daily_change, 2)
     }
+
+
+async def get_fundamentals(client):
+    result = {}
+
+    ids = list(dict.fromkeys(COINS.values()))
+
+    data = await get_json(
+        client,
+        CG + "/coins/markets",
+        {
+            "vs_currency": "usd",
+            "ids": ",".join(ids),
+            "per_page": 250,
+            "page": 1,
+            "sparkline": "false"
+        }
+    )
+
+    if not isinstance(data, list):
+        return result
+
+    by_id = {
+        x.get("id"): x
+        for x in data
+        if isinstance(x, dict)
+    }
+
+    for ticker, coin_id in COINS.items():
+        item = by_id.get(coin_id)
+
+        if not item:
+            continue
+
+        change = num(item.get("price_change_percentage_24h"))
+        cap = num(item.get("market_cap"))
+        volume = num(item.get("total_volume"))
+
+        score = clamp(
+            50
+            + change * 1.1
+            + (math.log10(max(volume, 1)) - 7) * 3
+            + (math.log10(max(cap, 1)) - 8) * 2,
+            10,
+            95
+        )
+
+        turnover = volume / cap * 100 if cap > 0 else 0
+
+        interest = clamp(
+            45
+            + min(30, turnover * 8)
+            + clamp(change * 0.45, -15, 15)
+            + (
+                5 if num(
+                    item.get("market_cap_change_percentage_24h")
+                ) > 0 else 0
+            ),
+            0,
+            100
+        )
+
+        result[ticker] = {
+            "score": score,
+            "interest_score": interest
+        }
+
+    return result
 
 
 async def scan_once():
     started = int(time.time())
     failures = []
+
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/3.0"},
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
+        headers={"User-Agent": "NobitexRadar/4.0"},
+        limits=httpx.Limits(
+            max_connections=10,
+            max_keepalive_connections=5
+        )
     ) as client:
-        response = await get_json(client, BASE + "/market/stats")
-        if not isinstance(response, dict) or response.get("status") != "ok":
-            raise RuntimeError("خطا در دریافت بازار نوبیتکس")
+
+        response = await get_json(
+            client,
+            BASE + "/market/stats"
+        )
+
+        if not isinstance(response, dict):
+            raise RuntimeError("دریافت آمار بازار ناموفق بود")
+
+        if response.get("status") != "ok":
+            raise RuntimeError("پاسخ آمار نوبیتکس معتبر نیست")
+
         stats = response.get("stats") or {}
-        if not isinstance(stats, dict):
-            raise RuntimeError("ساختار پاسخ آمار بازار نوبیتکس معتبر نیست")
 
         active = []
+
         for key, value in stats.items():
             parts = market_parts(key)
-            if not parts or not isinstance(value, dict) or value.get("isClosed", False):
+
+            if not parts:
                 continue
+
+            if not isinstance(value, dict):
+                continue
+
+            if value.get("isClosed", False):
+                continue
+
+            if parts[0] in STABLES:
+                continue
+
             active.append((key, value))
+
         if not active:
-            raise RuntimeError("هیچ بازار فعالی از نوبیتکس دریافت نشد")
+            raise RuntimeError("بازار فعالی پیدا نشد")
 
-        liquidity_items = [(key, parts[1], value)
-                           for key, value in active
-                           if (parts := market_parts(key))]
+        liquidity_items = [
+            (key, market_parts(key)[1], value)
+            for key, value in active
+        ]
+
         liquidity_scores = percentile_score_map(
-            liquidity_items, lambda item: item.get("volumeDst"), floor=20.0
+            liquidity_items,
+            lambda x: x.get("volumeDst"),
+            floor=20
         )
+
+        books_data = await get_json(
+            client,
+            BASE + "/v3/orderbook/all"
+        )
+
+        if not isinstance(books_data, dict):
+            books_data = {}
+            failures.append({
+                "market": "ORDERBOOK",
+                "error": "دریافت عمق بازار ناموفق بود"
+            })
+
+        books = {}
+
         for key, value in active:
-            value["_liquidity_score"] = liquidity_scores.get(key, 0.0)
-
-        fundamentals = {}
-        ids = list(dict.fromkeys(COINS.values()))
-        cg = await get_json(client, CG + "/coins/markets", {
-            "vs_currency": "usd", "ids": ",".join(ids),
-            "per_page": 250, "page": 1, "sparkline": "false"
-        })
-        if isinstance(cg, list):
-            byid = {item.get("id"): item for item in cg if isinstance(item, dict)}
-            for ticker, coin_id in COINS.items():
-                item = byid.get(coin_id)
-                if not item:
-                    continue
-                change = num(item.get("price_change_percentage_24h"), 0.0)
-                cap = num(item.get("market_cap"), 0.0)
-                volume = num(item.get("total_volume"), 0.0)
-                fundamental = clamp(
-                    50.0 + change * 1.1
-                    + (math.log10(max(volume, 1.0)) - 7.0) * 3.0
-                    + (math.log10(max(cap, 1.0)) - 8.0) * 2.0,
-                    10.0, 95.0
-                )
-                turnover = volume / cap * 100.0 if cap > 0 else 0.0
-                external_interest = clamp(
-                    45.0 + min(30.0, turnover * 8.0)
-                    + clamp(change * 0.45, -15.0, 15.0)
-                    + (5.0 if num(item.get("market_cap_change_percentage_24h")) > 0 else 0.0),
-                    0.0, 100.0
-                )
-                fundamentals[ticker] = {
-                    "score": fundamental,
-                    "interest_score": external_interest
-                }
-
-        all_books = await get_json(client, BASE + "/v3/orderbook/all")
-        if not isinstance(all_books, dict):
-            all_books = {}
-            failures.append({"market": "ORDERBOOK_ALL", "error": "دریافت اردربوک یکپارچه ناموفق بود"})
-
-        book_map = {}
-        for key, _ in active:
             symbol = api_symbol(key)
-            if symbol and isinstance(all_books.get(symbol), dict):
-                book_map[key] = parse_orderbook(all_books[symbol])
-            else:
-                book_map[key] = {"score": 0.0, "depth": 0.0, "available": False}
+            raw = books_data.get(symbol) if symbol else None
+            books[key] = parse_orderbook(raw)
 
         depth_items = []
+
         for key, value in active:
             parts = market_parts(key)
-            book = book_map.get(key, {})
-            if parts and book.get("available") and num(book.get("depth")) > 0:
-                depth_items.append((key, parts[1], book))
+            book = books.get(key, {})
+
+            if (
+                parts
+                and book.get("available")
+                and num(book.get("depth")) > 0
+            ):
+                depth_items.append(
+                    (key, parts[1], book)
+                )
+
         depth_scores = percentile_score_map(
-            depth_items, lambda item: item.get("depth"), floor=20.0
+            depth_items,
+            lambda x: x.get("depth"),
+            floor=20
         )
-        for key, _value in active:
-            book = book_map.get(key, {"depth": 0.0, "available": False})
-            book["score"] = depth_scores.get(key, 0.0) if book.get("available") else 0.0
+
+        for key, book in books.items():
             if book.get("available"):
-                book["score"] = round(clamp(
-                    book["score"] + num(book.get("imbalance")) * 5.0, 0.0, 100.0
-                ), 1)
+                book["score"] = round(
+                    clamp(
+                        depth_scores.get(key, 20)
+                        + num(book.get("imbalance")) * 5,
+                        0,
+                        100
+                    ),
+                    1
+                )
             else:
                 book["score"] = 0.0
-        for key, value in active:
-            value["_book"] = book_map.get(
-                key, {"score": 0.0, "depth": 0.0, "available": False}
+
+        # غربال اولیه بازارها؛ فقط ۲۰ بازار به تحلیل سنگین می‌روند.
+        candidates = []
+
+        for key, stat in active:
+            liquidity = liquidity_scores.get(key, 0)
+            depth_score = books.get(key, {}).get("score", 0)
+
+            pre_score = (
+                liquidity * 0.55
+                + depth_score * 0.45
             )
 
-        udf_sem = asyncio.Semaphore(4)
+            candidates.append(
+                (pre_score, key, stat)
+            )
 
-        async def analyse_market(key, stat):
-            symbol = api_symbol(key)
-            parts = market_parts(key)
-            if not symbol or not parts:
-                return None
-            display = parts[0].upper() + "-" + ("IRT" if quote_group(parts[1]) == "rls" else parts[1].upper())
-            async with udf_sem:
-                try:
-                    response = await client.get(
-                        BASE + "/market/udf/history",
-                        params={"symbol": symbol, "resolution": "5",
-                                "to": int(time.time()), "countback": 240},
-                        timeout=25
-                    )
-                    response.raise_for_status()
-                    data = response.json()
-                except (httpx.HTTPError, ValueError) as exc:
-                    failures.append({"market": display, "error": str(exc)[:180]})
-                    return None
-
-            if not isinstance(data, dict) or data.get("s") != "ok":
-                failures.append({"market": display, "error": str(data.get("errmsg", data.get("s", "داده کندل موجود نیست")))[:180] if isinstance(data, dict) else "پاسخ نامعتبر کندل"})
-                return None
-
-            raw = {name: data.get(source, []) for name, source in
-                   (("c", "c"), ("h", "h"), ("l", "l"), ("v", "v"))}
-            if not all(isinstance(values, list) for values in raw.values()):
-                failures.append({"market": display, "error": "ساختار آرایه کندل نامعتبر است"})
-                return None
-            n = min(len(values) for values in raw.values())
-            if n < 60:
-                failures.append({"market": display, "error": f"تعداد کندل کافی نیست: {n}"})
-                return None
-            candles = {name: [num(x, float("nan")) for x in values[-n:]]
-                       for name, values in raw.items()}
-            clean = []
-            for c, h, low, vol in zip(candles["c"], candles["h"], candles["l"], candles["v"]):
-                if all(math.isfinite(x) for x in (c, h, low, vol)) and c > 0 and h > 0 and low > 0 and vol >= 0:
-                    clean.append((c, h, low, vol))
-            if len(clean) < 60:
-                failures.append({"market": display, "error": "کمتر از ۶۰ کندل معتبر پس از پاک‌سازی داده‌ها"})
-                return None
-            candles = {
-                "c": [x[0] for x in clean],
-                "h": [x[1] for x in clean],
-                "l": [x[2] for x in clean],
-                "v": [x[3] for x in clean]
-            }
-            result = analyse(display, stat, candles, fundamentals.get(parts[0], {}))
-            return result
-
-        results = await asyncio.gather(
-            *(analyse_market(key, value) for key, value in active),
-            return_exceptions=True
+        candidates.sort(
+            key=lambda x: x[0],
+            reverse=True
         )
-        signals = []
-        for (key, _), result in zip(active, results):
-            if isinstance(result, dict):
-                signals.append(result)
-            elif isinstance(result, Exception):
-                parts = market_parts(key)
-                display = (parts[0].upper() + "-" + parts[1].upper()) if parts else str(key)
-                failures.append({"market": display, "error": str(result)[:180]})
 
-        signals.sort(key=lambda item: item["score"], reverse=True)
+        candidates = candidates[:MAX_CANDIDATES]
+
+        fundamentals = await get_fundamentals(client)
+
+        signals = []
+
+        # هر بازار سه درخواست کندل دارد:
+        # ۱ ساعت، ۴ ساعت و روزانه.
+        # صف مشترک، فاصله درخواست‌ها را کنترل می‌کند.
+        for _, key, stat in candidates:
+            parts = market_parts(key)
+
+            if not parts:
+                continue
+
+            symbol = api_symbol(key)
+
+            display = (
+                parts[0].upper()
+                + "-"
+                + (
+                    "IRT"
+                    if quote_group(parts[1]) == "rls"
+                    else parts[1].upper()
+                )
+            )
+
+            one_hour, err1 = await get_candles(
+                client, symbol, "60", 220
+            )
+
+            if err1:
+                failures.append({
+                    "market": display + "-1H",
+                    "error": err1
+                })
+                continue
+
+            four_hour, err4 = await get_candles(
+                client, symbol, "240", 220
+            )
+
+            if err4:
+                failures.append({
+                    "market": display + "-4H",
+                    "error": err4
+                })
+                continue
+
+            daily, errd = await get_candles(
+                client, symbol, "D", 220
+            )
+
+            if errd:
+                failures.append({
+                    "market": display + "-1D",
+                    "error": errd
+                })
+                continue
+
+            result = analyse_multiday(
+                display,
+                stat,
+                one_hour,
+                four_hour,
+                daily,
+                books.get(key, {}),
+                liquidity_scores.get(key, 0),
+                fundamentals.get(parts[0], {})
+            )
+
+            if result:
+                signals.append(result)
+
+        signals.sort(
+            key=lambda x: x["score"],
+            reverse=True
+        )
+
         con = db()
+
         try:
-            con.execute("DELETE FROM scans WHERE ts<?", (started - 7 * 86400,))
+            con.execute(
+                "DELETE FROM scans WHERE ts<?",
+                (started - 7 * 86400,)
+            )
+
             for item in signals:
                 base, quote = item["symbol"].split("-", 1)
+
                 con.execute("""
                 INSERT INTO scans(
-                  ts,symbol,base,quote,price,score,expected_pct,risk_pct,
-                  entry_low,entry_high,stop,target1,target2,confidence,reasons,
-                  technical,fundamental,liquidity,depth_score,orderbook_depth,interest_score,
-                  rsi,change24,change30m,volume_ratio
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ts,symbol,base,quote,price,score,
+                    expected_pct,risk_pct,entry_low,entry_high,
+                    stop,target1,target2,confidence,reasons,
+                    technical,fundamental,liquidity,depth_score,
+                    orderbook_depth,interest_score,rsi,change24,
+                    change30m,volume_ratio,trend_1h,trend_4h,
+                    trend_1d,structure_score,risk_control,daily_change
+                )
+                VALUES(
+                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                )
                 """, (
-                    started, item["symbol"], base, quote, item["price"], item["score"],
-                    item["expected_pct"], item["risk_pct"], item["entry_low"], item["entry_high"],
-                    item["stop"], item["target1"], item["target2"], item["confidence"],
-                    json.dumps(item["reasons"], ensure_ascii=False), item["technical"],
-                    item["fundamental"], item["liquidity"], item["depth_score"],
-                    item["orderbook_depth"], item["interest_score"], item["rsi"],
-                    item["change24"], item["change30m"], item["volume_ratio"]
+                    started,
+                    item["symbol"],
+                    base,
+                    quote,
+                    item["price"],
+                    item["score"],
+                    item["expected_pct"],
+                    item["risk_pct"],
+                    item["entry_low"],
+                    item["entry_high"],
+                    item["stop"],
+                    item["target1"],
+                    item["target2"],
+                    item["confidence"],
+                    json.dumps(
+                        item["reasons"],
+                        ensure_ascii=False
+                    ),
+                    item["technical"],
+                    item["fundamental"],
+                    item["liquidity"],
+                    item["depth_score"],
+                    item["orderbook_depth"],
+                    item["interest_score"],
+                    item["rsi"],
+                    item["change24"],
+                    item["change30m"],
+                    item["volume_ratio"],
+                    item["trend_1h"],
+                    item["trend_4h"],
+                    item["trend_1d"],
+                    item["structure_score"],
+                    item["risk_control"],
+                    item["daily_change"]
                 ))
+
             con.commit()
+
         finally:
             con.close()
 
         return {
             "timestamp": started,
             "markets_seen": len(active),
+            "candidates": len(candidates),
             "analysed": len(signals),
             "failed": len(failures),
-            "failure_samples": failures[:12],
-            "signals": [item for item in signals if item["score"] >= 60][:100]
+            "failure_samples": failures[:15],
+            "signals": signals[:10]
         }
 
 
@@ -588,26 +1087,37 @@ state = {
     "last_error": None,
     "running": False,
     "markets_seen": 0,
+    "candidates": 0,
     "analysed": 0,
     "failed": 0,
     "failure_samples": []
 }
+
 scan_lock = asyncio.Lock()
 
 
 async def run_and_update_state():
     state["running"] = True
+
     try:
         result = await scan_once()
-        state.update(
-            last_scan=result["timestamp"], last_error=None,
-            markets_seen=result["markets_seen"], analysed=result["analysed"],
-            failed=result["failed"], failure_samples=result["failure_samples"]
-        )
+
+        state.update({
+            "last_scan": result["timestamp"],
+            "last_error": None,
+            "markets_seen": result["markets_seen"],
+            "candidates": result["candidates"],
+            "analysed": result["analysed"],
+            "failed": result["failed"],
+            "failure_samples": result["failure_samples"]
+        })
+
         return result
+
     except Exception as exc:
         state["last_error"] = str(exc)
         raise
+
     finally:
         state["running"] = False
 
@@ -617,10 +1127,13 @@ async def scanner():
         try:
             async with scan_lock:
                 await run_and_update_state()
+
         except asyncio.CancelledError:
             raise
+
         except Exception:
             pass
+
         await asyncio.sleep(SCAN_INTERVAL)
 
 
@@ -628,19 +1141,32 @@ async def scanner():
 async def lifespan(app):
     con = db()
     con.close()
+
     task = asyncio.create_task(scanner())
+
     try:
         yield
+
     finally:
         task.cancel()
+
         try:
             await task
         except asyncio.CancelledError:
             pass
 
 
-app = FastAPI(title="Nobitex Radar Pro", version="3.0.0", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app = FastAPI(
+    title="Nobitex Radar Pro",
+    version="4.0.0",
+    lifespan=lifespan
+)
+
+app.mount(
+    "/static",
+    StaticFiles(directory="static"),
+    name="static"
+)
 
 
 @app.get("/")
@@ -650,83 +1176,153 @@ async def home():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "version": "3.0.0"}
+    return {
+        "ok": True,
+        "version": "4.0.0"
+    }
 
 
 @app.get("/api/status")
 async def status():
-    return {**state, "interval_seconds": SCAN_INTERVAL, "database": DB_PATH}
+    return {
+        **state,
+        "interval_seconds": SCAN_INTERVAL,
+        "database": DB_PATH,
+        "max_candidates": MAX_CANDIDATES
+    }
 
 
 @app.post("/api/scan")
 async def manual_scan():
     if scan_lock.locked():
-        raise HTTPException(409, "اسکن در حال اجراست")
+        raise HTTPException(
+            409,
+            "اسکن در حال اجراست"
+        )
+
     await scan_lock.acquire()
+
     try:
         return await run_and_update_state()
+
     except Exception as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(
+            502,
+            str(exc)
+        )
+
     finally:
         scan_lock.release()
 
 
 @app.get("/api/signals")
-async def signals(min_score: float = 0, quote: Optional[str] = None, limit: int = 100):
+async def signals(
+    min_score: float = 0,
+    quote: Optional[str] = None,
+    limit: int = 10
+):
     con = db()
+
     try:
-        row = con.execute("SELECT MAX(ts) FROM scans").fetchone()
+        row = con.execute(
+            "SELECT MAX(ts) FROM scans"
+        ).fetchone()
+
         ts = row[0]
+
         if not ts:
-            return {"timestamp": None, "signals": []}
+            return {
+                "timestamp": None,
+                "signals": []
+            }
+
         query = """
-        SELECT symbol,base,quote,price,score,expected_pct,risk_pct,entry_low,entry_high,
-        stop,target1,target2,confidence,reasons,technical,fundamental,liquidity,
-        depth_score,orderbook_depth,interest_score,rsi,change24,change30m,volume_ratio
-        FROM scans WHERE ts=? AND score>=?
+        SELECT
+            symbol,base,quote,price,score,
+            expected_pct,risk_pct,entry_low,entry_high,
+            stop,target1,target2,confidence,reasons,
+            technical,fundamental,liquidity,depth_score,
+            orderbook_depth,interest_score,rsi,change24,
+            change30m,volume_ratio,trend_1h,trend_4h,
+            trend_1d,structure_score,risk_control,daily_change
+        FROM scans
+        WHERE ts=? AND score>=?
         """
+
         args = [ts, min_score]
+
         if quote:
             query += " AND UPPER(quote)=UPPER(?)"
             args.append(quote)
+
         query += " ORDER BY score DESC LIMIT ?"
-        args.append(max(1, min(500, limit)))
-        rows = con.execute(query, args).fetchall()
+        args.append(max(1, min(10, limit)))
+
+        rows = con.execute(
+            query,
+            args
+        ).fetchall()
+
     finally:
         con.close()
 
     keys = [
-        "symbol", "base", "quote", "price", "score", "expected_pct", "risk_pct",
-        "entry_low", "entry_high", "stop", "target1", "target2", "confidence",
-        "reasons", "technical", "fundamental", "liquidity", "depth_score",
-        "orderbook_depth", "interest_score", "rsi", "change24", "change30m", "volume_ratio"
+        "symbol", "base", "quote", "price", "score",
+        "expected_pct", "risk_pct", "entry_low", "entry_high",
+        "stop", "target1", "target2", "confidence", "reasons",
+        "technical", "fundamental", "liquidity", "depth_score",
+        "orderbook_depth", "interest_score", "rsi", "change24",
+        "change30m", "volume_ratio", "trend_1h", "trend_4h",
+        "trend_1d", "structure_score", "risk_control",
+        "daily_change"
     ]
+
     output = []
+
     for row in rows:
         item = dict(zip(keys, row))
+
         try:
-            item["reasons"] = json.loads(item["reasons"] or "[]")
+            item["reasons"] = json.loads(
+                item["reasons"] or "[]"
+            )
         except (TypeError, ValueError):
             item["reasons"] = []
+
         output.append(item)
-    return {"timestamp": ts, "signals": output}
+
+    return {
+        "timestamp": ts,
+        "signals": output
+    }
 
 
 @app.get("/api/history/{symbol}")
 async def history(symbol: str):
     con = db()
+
     try:
         rows = con.execute("""
         SELECT ts,price,score,expected_pct,risk_pct
-        FROM scans WHERE symbol=? ORDER BY ts DESC LIMIT 100
+        FROM scans
+        WHERE symbol=?
+        ORDER BY ts DESC
+        LIMIT 100
         """, (symbol.upper(),)).fetchall()
+
     finally:
         con.close()
+
     return {
         "symbol": symbol.upper(),
         "history": [
-            {"timestamp": row[0], "price": row[1], "score": row[2],
-             "expected_pct": row[3], "risk_pct": row[4]}
+            {
+                "timestamp": row[0],
+                "price": row[1],
+                "score": row[2],
+                "expected_pct": row[3],
+                "risk_pct": row[4]
+            }
             for row in rows
         ]
     }
