@@ -231,8 +231,12 @@ def analyse(symbol, stat, candles, fund):
     ))
 
     book = stat.get("_book",{})
-    depth_score = num(book.get("score"),50)
     depth = num(book.get("depth"),0)
+
+    depth_score = (
+    num(book.get("score"),0)
+    if depth > 0 else 0
+)
 
     fundamental_score = num(fund.get("score"),50)
     day_change = num(stat.get("dayChange"), 0)
