@@ -24,6 +24,9 @@ COIN_IDS = {
 }
 
 def db():
+db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+os.makedirs(db_dir, exist_ok=True)
+
     con = sqlite3.connect(DB_PATH)
     con.execute("""CREATE TABLE IF NOT EXISTS scans(
       id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, symbol TEXT NOT NULL,
