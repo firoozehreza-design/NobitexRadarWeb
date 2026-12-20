@@ -252,16 +252,16 @@ def analyse(symbol, stat, candles, fund):
     )
 
     score = (
-        trend*.25 +
-        momentum*.19 +
-        rsi_score*.10 +
-        volume_score*.10 +
-        liquidity_score*.12 +
-        depth_score*.12 +
-        interest_score*.07 +
-        fundamental_score*.05
-        - risk_penalty
-    )
+    trend*.20 +
+    momentum*.15 +
+    rsi_score*.08 +
+    volume_score*.12 +
+    liquidity_score*.12 +
+    depth_score*.15 +
+    interest_score*.13 +
+    fundamental_score*.05
+    - risk_penalty
+)
 
     score = max(0,min(100,score))
 
