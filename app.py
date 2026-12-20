@@ -235,7 +235,15 @@ def analyse(symbol, stat, candles, fund):
     depth = num(book.get("depth"),0)
 
     fundamental_score = num(fund.get("score"),50)
-    interest_score = num(fund.get("interest_score"),50)
+    day_change = num(stat.get("dayChange"), 0)
+
+    volume_interest = max(-20, min(25, (volratio-1)*15))
+    price_interest = max(-18, min(18, day_change*0.6))
+    liquidity_interest = max(-7.5, min(7.5, (liquidity_score-50)*0.15))
+
+    interest_score = max(0, min(100,
+    50 + volume_interest + price_interest + liquidity_interest
+))
 
     risk_penalty = (
         min(25,max(0,atr_pct-2)*3)
