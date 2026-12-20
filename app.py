@@ -404,7 +404,7 @@ async def scan_once():
                 return key,{"score":50,"depth":0}
 
             api_quote = "IRT" if parts[1] == "rls" else parts[1].upper()
-symbol = parts[0].upper()+api_quote
+            symbol = parts[0].upper()+api_quote
 
             async with semaphore:
                 result = await orderbook(client,symbol)
@@ -439,7 +439,7 @@ symbol = parts[0].upper()+api_quote
                 "IRT" if quote=="rls" else quote.upper()
             )
             api_quote = "IRT" if quote == "rls" else quote.upper()
-api_symbol = base.upper()+api_quote
+            api_symbol = base.upper()+api_quote
 
             async with udf_sem:
                 now=int(time.time())
