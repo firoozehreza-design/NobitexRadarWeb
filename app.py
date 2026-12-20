@@ -5,7 +5,7 @@ import math
 import os
 import sqlite3
 import time
-
+ 
 import httpx
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -403,7 +403,8 @@ async def scan_once():
             if len(parts)!=2:
                 return key,{"score":50,"depth":0}
 
-            symbol = parts[0].upper()+parts[1].upper()
+            api_quote = "IRT" if parts[1] == "rls" else parts[1].upper()
+symbol = parts[0].upper()+api_quote
 
             async with semaphore:
                 result = await orderbook(client,symbol)
@@ -437,7 +438,8 @@ async def scan_once():
             display = base.upper()+"-"+(
                 "IRT" if quote=="rls" else quote.upper()
             )
-            api_symbol = base.upper()+quote.upper()
+            api_quote = "IRT" if quote == "rls" else quote.upper()
+api_symbol = base.upper()+api_quote
 
             async with udf_sem:
                 now=int(time.time())
