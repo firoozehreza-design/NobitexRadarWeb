@@ -22,18 +22,44 @@ MAX_CANDIDATES = 20
 OHLC_GAP = 1.1
 
 COINS = {
-    "btc": "bitcoin", "eth": "ethereum", "bnb": "binancecoin",
-    "sol": "solana", "xrp": "ripple", "ada": "cardano",
-    "doge": "dogecoin", "trx": "tron", "ton": "the-open-network",
-    "dot": "polkadot", "link": "chainlink", "ltc": "litecoin",
-    "bch": "bitcoin-cash", "uni": "uniswap", "shib": "shiba-inu",
-    "avax": "avalanche-2", "pol": "matic-network", "atom": "cosmos",
-    "etc": "ethereum-classic", "xlm": "stellar", "near": "near",
-    "apt": "aptos", "arb": "arbitrum", "op": "optimism",
-    "fil": "filecoin", "inj": "injective-protocol", "sui": "sui",
-    "pepe": "pepe", "wif": "dogwifcoin", "aave": "aave",
-    "icp": "internet-computer", "ondo": "ondo-finance",
-    "render": "render-token", "fet": "artificial-superintelligence-alliance"
+    "btc": "bitcoin",
+    "eth": "ethereum",
+    "bnb": "binancecoin",
+    "sol": "solana",
+    "xrp": "ripple",
+    "ada": "cardano",
+    "doge": "dogecoin",
+    "trx": "tron",
+    "ton": "the-open-network",
+    "dot": "polkadot",
+    "link": "chainlink",
+    "ltc": "litecoin",
+    "bch": "bitcoin-cash",
+    "uni": "uniswap",
+    "shib": "shiba-inu",
+    "avax": "avalanche-2",
+    "pol": "matic-network",
+    "atom": "cosmos",
+    "etc": "ethereum-classic",
+    "xlm": "stellar",
+    "near": "near",
+    "apt": "aptos",
+    "arb": "arbitrum",
+    "op": "optimism",
+    "fil": "filecoin",
+    "inj": "injective-protocol",
+    "sui": "sui",
+    "pepe": "pepe",
+    "wif": "dogwifcoin",
+    "aave": "aave",
+    "icp": "internet-computer",
+    "ondo": "ondo-finance",
+    "render": "render-token",
+    "fet": "artificial-superintelligence-alliance",
+    "strk": "starknet",
+    "not": "notcoin",
+    "magic": "magic",
+    "xaut": "tether-gold"
 }
 
 STABLES = {
@@ -181,7 +207,7 @@ def rsi(values, period=14):
         return 100.0
 
     rs = avg_gain / avg_loss
-    return 100.0 - 100.0 / (1.0 + rs)
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
 def market_parts(key):
@@ -381,7 +407,7 @@ async def get_candles(client, symbol, resolution, countback=220):
 
     n = min(len(data[k]) for k in required)
 
-    if n < 60:
+    if n < 61:
         return None, f"تعداد کندل کافی نیست: {n}"
 
     rows = []
@@ -402,7 +428,7 @@ async def get_candles(client, symbol, resolution, countback=220):
         ):
             rows.append((c, h, low, v))
 
-    # آخرین کندل ممکن است هنوز در حال تشکیل باشد؛ آن را حذف می‌کنیم.
+    # حذف آخرین کندل که ممکن است هنوز در حال تشکیل باشد.
     if len(rows) < 61:
         return None, "برای حذف کندل جاری، کندل بسته‌شده کافی نیست"
 
@@ -595,13 +621,19 @@ def analyse_multiday(
         interest = interest_local
 
     atr_pct = h4["atr_pct"]
+    volume_ratio = h1["volume_ratio"]
+
+    # جریمه ریسک ناشی از اسپرد و حجم پایین
+    spread_penalty = max(0.0, spread_pct - 0.15) * 30.0
+    volume_penalty = max(0.0, 0.80 - volume_ratio) * 22.0
 
     risk_control = clamp(
         100
         - max(0, atr_pct - 2) * 8
-        - max(0, 35 - liquidity_score) * 0.5
-        - max(0, 35 - depth_score) * 0.5
-        - max(0, spread_pct - 0.15) * 18,
+        - max(0, 45 - liquidity_score) * 0.55
+        - max(0, 45 - depth_score) * 0.65
+        - spread_penalty
+        - volume_penalty,
         0,
         100
     )
@@ -637,7 +669,23 @@ def analyse_multiday(
     if risk_control < 25:
         score = min(score, 35)
     elif risk_control < 50:
-        score = min(score, 55)
+        score = min(score, 50)
+
+    # سقف امتیاز برای اسپرد بالا
+    if spread_pct >= 1.0:
+        score = min(score, 40)
+    elif spread_pct >= 0.60:
+        score = min(score, 48)
+    elif spread_pct >= 0.40:
+        score = min(score, 58)
+
+    # سقف امتیاز برای حجم پایین
+    if volume_ratio < 0.20:
+        score = min(score, 45)
+    elif volume_ratio < 0.40:
+        score = min(score, 52)
+    elif volume_ratio < 0.60:
+        score = min(score, 60)
 
     atr = h4["atr"]
 
@@ -691,6 +739,12 @@ def analyse_multiday(
     if h1["rsi"] > 76:
         reasons.append("هشدار بیش خرید")
 
+    if spread_pct >= 0.40:
+        reasons.append("هشدار اسپرد بالا")
+
+    if volume_ratio < 0.60:
+        reasons.append("هشدار حجم معاملات پایین")
+
     if not reasons:
         reasons.append("نشانه صعودی کافی مشاهده نشد")
 
@@ -723,8 +777,10 @@ def analyse_multiday(
             (h1["trend"] + h4["trend"] + d1["trend"]) / 3,
             1
         ),
-        "fundamental": round(
-            num(fundamental.get("score"), 50), 1
+        "fundamental": (
+            round(num(fundamental.get("score")), 1)
+            if fundamental.get("score") is not None
+            else None
         ),
         "liquidity": round(liquidity_score, 1),
         "depth_score": round(depth_score, 1),
@@ -732,8 +788,7 @@ def analyse_multiday(
         "interest_score": round(interest, 1),
         "rsi": round(h1["rsi"], 1),
         "change24": round(daily_change, 2),
-        # برای سازگاری با نسخه قدیمی حفظ شده؛ مقدار واقعی ۶ ساعته است.
-        "change30m": round(h1["ret6"], 2),
+        "change30m": None,
         "change6h": round(h1["ret6"], 2),
         "spread_pct": round(spread_pct, 4),
         "volume_ratio": round(h1["volume_ratio"], 2),
@@ -819,7 +874,7 @@ async def scan_once():
     failures = []
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/4.1"},
+        headers={"User-Agent": "NobitexRadar/4.1.1"},
         limits=httpx.Limits(
             max_connections=10,
             max_keepalive_connections=5
@@ -1003,6 +1058,29 @@ async def scan_once():
                 })
                 continue
 
+            # بازده واقعی ۳۰ دقیقه‌ای
+            # خطای این درخواست، تحلیل اصلی را متوقف نمی‌کند.
+            candles_30m, err30 = await get_candles(
+                client, symbol, "30", 70
+            )
+
+            change30m = None
+
+            if candles_30m and len(candles_30m["c"]) >= 2:
+                previous_30m = candles_30m["c"][-2]
+                latest_30m = candles_30m["c"][-1]
+
+                if previous_30m > 0:
+                    change30m = round(
+                        (latest_30m / previous_30m - 1) * 100,
+                        2
+                    )
+            elif err30:
+                failures.append({
+                    "market": display + "-30M",
+                    "error": err30
+                })
+
             result = analyse_multiday(
                 display,
                 stat,
@@ -1015,6 +1093,7 @@ async def scan_once():
             )
 
             if result:
+                result["change30m"] = change30m
                 signals.append(result)
 
         signals.sort(
@@ -1040,8 +1119,9 @@ async def scan_once():
                     stop,target1,target2,confidence,reasons,
                     technical,fundamental,liquidity,depth_score,
                     orderbook_depth,interest_score,rsi,change24,
-                    change30m,change6h,spread_pct,volume_ratio,trend_1h,trend_4h,
-                    trend_1d,structure_score,risk_control,daily_change
+                    change30m,change6h,spread_pct,volume_ratio,
+                    trend_1h,trend_4h,trend_1d,structure_score,
+                    risk_control,daily_change
                 )
                 VALUES(
                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
@@ -1177,7 +1257,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Nobitex Radar Pro",
-    version="4.1.0",
+    version="4.1.1",
     lifespan=lifespan
 )
 
@@ -1197,7 +1277,7 @@ async def home():
 async def health():
     return {
         "ok": True,
-        "version": "4.1.0"
+        "version": "4.1.1"
     }
 
 
@@ -1262,8 +1342,9 @@ async def signals(
             stop,target1,target2,confidence,reasons,
             technical,fundamental,liquidity,depth_score,
             orderbook_depth,interest_score,rsi,change24,
-            change30m,change6h,spread_pct,volume_ratio,trend_1h,trend_4h,
-            trend_1d,structure_score,risk_control,daily_change
+            change30m,change6h,spread_pct,volume_ratio,
+            trend_1h,trend_4h,trend_1d,structure_score,
+            risk_control,daily_change
         FROM scans
         WHERE ts=? AND score>=?
         """
@@ -1292,8 +1373,8 @@ async def signals(
         "technical", "fundamental", "liquidity", "depth_score",
         "orderbook_depth", "interest_score", "rsi", "change24",
         "change30m", "change6h", "spread_pct", "volume_ratio",
-        "trend_1h", "trend_4h", "trend_1d", "structure_score", "risk_control",
-        "daily_change"
+        "trend_1h", "trend_4h", "trend_1d", "structure_score",
+        "risk_control", "daily_change"
     ]
 
     output = []
