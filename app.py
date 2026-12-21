@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import math
@@ -19,6 +18,13 @@ DB_PATH = os.getenv("RADAR_DB", "radar.db")
 SCAN_INTERVAL = max(600, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
 
 MAX_CANDIDATES = 20
+VERSION = "4.1.2"
+fundamental_diagnostic = {
+    "status": "not_checked",
+    "http_status": None,
+    "message": None,
+    "coins_received": 0
+}
 OHLC_GAP = 1.1
 
 COINS = {
@@ -272,6 +278,21 @@ def percentile_score_map(items, value_getter, floor=20.0):
             i = j
 
     return output
+
+
+def absolute_depth_score(depth, quote):
+    depth = max(0.0, num(depth))
+    q = quote_group(quote)
+    threshold = 1_000_000_000.0 if q == "rls" else 100_000.0
+
+    if depth <= 0:
+        return 0.0
+
+    return clamp(
+        100.0 * math.log1p(depth) / math.log1p(threshold),
+        0.0,
+        100.0
+    )
 
 
 async def get_json(client, url, params=None):
@@ -659,33 +680,42 @@ def analyse_multiday(
     )
 
     score = clamp(score, 0, 100)
+    score_cap_reasons = []
 
-    if h4["trend"] < 45:
-        score = min(score, 55)
+    if h4["trend"] < 45 and score > 55:
+        score = 55
+        score_cap_reasons.append("سقف امتیاز به‌علت ضعف روند ۴ ساعته")
 
-    if d1["trend"] < 40:
-        score = min(score, 58)
+    if d1["trend"] < 40 and score > 58:
+        score = 58
+        score_cap_reasons.append("سقف امتیاز به‌علت ضعف روند روزانه")
 
-    if risk_control < 25:
-        score = min(score, 35)
-    elif risk_control < 50:
-        score = min(score, 50)
+    if risk_control < 25 and score > 35:
+        score = 35
+        score_cap_reasons.append("سقف امتیاز به‌علت ریسک بسیار بالا")
+    elif risk_control < 50 and score > 50:
+        score = 50
+        score_cap_reasons.append("سقف امتیاز به‌علت ریسک بالا")
 
-    # سقف امتیاز برای اسپرد بالا
-    if spread_pct >= 1.0:
-        score = min(score, 40)
-    elif spread_pct >= 0.60:
-        score = min(score, 48)
-    elif spread_pct >= 0.40:
-        score = min(score, 58)
+    if spread_pct >= 1.0 and score > 40:
+        score = 40
+        score_cap_reasons.append("سقف امتیاز به‌علت اسپرد بسیار بالا")
+    elif spread_pct >= 0.60 and score > 48:
+        score = 48
+        score_cap_reasons.append("سقف امتیاز به‌علت اسپرد بالا")
+    elif spread_pct >= 0.40 and score > 58:
+        score = 58
+        score_cap_reasons.append("سقف امتیاز به‌علت اسپرد نسبتاً بالا")
 
-    # سقف امتیاز برای حجم پایین
-    if volume_ratio < 0.20:
-        score = min(score, 45)
-    elif volume_ratio < 0.40:
-        score = min(score, 52)
-    elif volume_ratio < 0.60:
-        score = min(score, 60)
+    if volume_ratio < 0.20 and score > 45:
+        score = 45
+        score_cap_reasons.append("سقف امتیاز به‌علت حجم بسیار پایین")
+    elif volume_ratio < 0.40 and score > 52:
+        score = 52
+        score_cap_reasons.append("سقف امتیاز به‌علت حجم پایین")
+    elif volume_ratio < 0.60 and score > 60:
+        score = 60
+        score_cap_reasons.append("سقف امتیاز به‌علت حجم کمتر از حد مطلوب")
 
     atr = h4["atr"]
 
@@ -745,6 +775,13 @@ def analyse_multiday(
     if volume_ratio < 0.60:
         reasons.append("هشدار حجم معاملات پایین")
 
+    if fundamental.get("interest_score") is None:
+        reasons.append(
+            "توجه معاملاتی تخمینی است؛ داده مستقل کاربران موجود نیست"
+        )
+
+    reasons.extend(score_cap_reasons)
+
     if not reasons:
         reasons.append("نشانه صعودی کافی مشاهده نشد")
 
@@ -786,6 +823,11 @@ def analyse_multiday(
         "depth_score": round(depth_score, 1),
         "orderbook_depth": round(depth, 2),
         "interest_score": round(interest, 1),
+        "interest_source": (
+            "coingecko_market_data"
+            if fundamental.get("interest_score") is not None
+            else "estimated_trading_activity"
+        ),
         "rsi": round(h1["rsi"], 1),
         "change24": round(daily_change, 2),
         "change30m": None,
@@ -802,23 +844,60 @@ def analyse_multiday(
 
 
 async def get_fundamentals(client):
-    result = {}
+    global fundamental_diagnostic
 
+    result = {}
     ids = list(dict.fromkeys(COINS.values()))
 
-    data = await get_json(
-        client,
-        CG + "/coins/markets",
-        {
-            "vs_currency": "usd",
-            "ids": ",".join(ids),
-            "per_page": 250,
-            "page": 1,
-            "sparkline": "false"
-        }
-    )
+    try:
+        response = await client.get(
+            CG + "/coins/markets",
+            params={
+                "vs_currency": "usd",
+                "ids": ",".join(ids),
+                "per_page": 250,
+                "page": 1,
+                "sparkline": "false"
+            },
+            timeout=20
+        )
+        status_code = response.status_code
 
-    if not isinstance(data, list):
+        if status_code != 200:
+            body = (response.text or "")[:240].replace("\n", " ")
+            fundamental_diagnostic = {
+                "status": "http_error",
+                "http_status": status_code,
+                "message": body or "پاسخ غیرموفق از CoinGecko",
+                "coins_received": 0
+            }
+            return result
+
+        data = response.json()
+        if not isinstance(data, list):
+            fundamental_diagnostic = {
+                "status": "invalid_response",
+                "http_status": status_code,
+                "message": "ساختار پاسخ CoinGecko نامعتبر است",
+                "coins_received": 0
+            }
+            return result
+
+    except httpx.TimeoutException:
+        fundamental_diagnostic = {
+            "status": "timeout",
+            "http_status": None,
+            "message": "مهلت پاسخ CoinGecko تمام شد",
+            "coins_received": 0
+        }
+        return result
+    except (httpx.HTTPError, ValueError) as exc:
+        fundamental_diagnostic = {
+            "status": "request_error",
+            "http_status": None,
+            "message": str(exc)[:240],
+            "coins_received": 0
+        }
         return result
 
     by_id = {
@@ -829,7 +908,6 @@ async def get_fundamentals(client):
 
     for ticker, coin_id in COINS.items():
         item = by_id.get(coin_id)
-
         if not item:
             continue
 
@@ -847,7 +925,6 @@ async def get_fundamentals(client):
         )
 
         turnover = volume / cap * 100 if cap > 0 else 0
-
         interest = clamp(
             45
             + min(30, turnover * 8)
@@ -866,6 +943,15 @@ async def get_fundamentals(client):
             "interest_score": interest
         }
 
+    fundamental_diagnostic = {
+        "status": "ok" if result else "no_matching_coins",
+        "http_status": 200,
+        "message": (
+            None if result
+            else "پاسخ دریافت شد اما نماد قابل تطبیق پیدا نشد"
+        ),
+        "coins_received": len(result)
+    }
     return result
 
 
@@ -874,7 +960,7 @@ async def scan_once():
     failures = []
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/4.1.1"},
+        headers={"User-Agent": "NobitexRadar/4.1.2"},
         limits=httpx.Limits(
             max_connections=10,
             max_keepalive_connections=5
@@ -969,10 +1055,18 @@ async def scan_once():
 
         for key, book in books.items():
             if book.get("available"):
+                quote = market_parts(key)[1]
+                relative = depth_scores.get(key, 20.0)
+                absolute = absolute_depth_score(book.get("depth"), quote)
+                imbalance = num(book.get("imbalance"))
+
+                book["relative_depth_score"] = round(relative, 1)
+                book["absolute_depth_score"] = round(absolute, 1)
                 book["score"] = round(
                     clamp(
-                        depth_scores.get(key, 20)
-                        + num(book.get("imbalance")) * 5,
+                        relative * 0.55
+                        + absolute * 0.45
+                        + imbalance * 5,
                         0,
                         100
                     ),
@@ -980,6 +1074,8 @@ async def scan_once():
                 )
             else:
                 book["score"] = 0.0
+                book["relative_depth_score"] = 0.0
+                book["absolute_depth_score"] = 0.0
 
         candidates = []
 
@@ -1189,7 +1285,8 @@ state = {
     "candidates": 0,
     "analysed": 0,
     "failed": 0,
-    "failure_samples": []
+    "failure_samples": [],
+    "fundamental_status": dict(fundamental_diagnostic)
 }
 
 scan_lock = asyncio.Lock()
@@ -1208,7 +1305,8 @@ async def run_and_update_state():
             "candidates": result["candidates"],
             "analysed": result["analysed"],
             "failed": result["failed"],
-            "failure_samples": result["failure_samples"]
+            "failure_samples": result["failure_samples"],
+            "fundamental_status": dict(fundamental_diagnostic)
         })
 
         return result
@@ -1257,7 +1355,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Nobitex Radar Pro",
-    version="4.1.1",
+    version=VERSION,
     lifespan=lifespan
 )
 
@@ -1277,7 +1375,7 @@ async def home():
 async def health():
     return {
         "ok": True,
-        "version": "4.1.1"
+        "version": VERSION
     }
 
 
@@ -1388,6 +1486,12 @@ async def signals(
             )
         except (TypeError, ValueError):
             item["reasons"] = []
+
+        item["interest_source"] = (
+            "coingecko_market_data"
+            if item.get("fundamental") is not None
+            else "estimated_trading_activity"
+        )
 
         output.append(item)
 
