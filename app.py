@@ -18,7 +18,7 @@ DB_PATH = os.getenv("RADAR_DB", "radar.db")
 SCAN_INTERVAL = max(600, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
 
 MAX_CANDIDATES = 20
-VERSION = "4.1.2"
+VERSION = "4.1.3"
 fundamental_diagnostic = {
     "status": "not_checked",
     "http_status": None,
@@ -283,13 +283,29 @@ def percentile_score_map(items, value_getter, floor=20.0):
 def absolute_depth_score(depth, quote):
     depth = max(0.0, num(depth))
     q = quote_group(quote)
-    threshold = 1_000_000_000.0 if q == "rls" else 100_000.0
+    threshold = 100_000_000_000.0 if q == "rls" else 50_000.0
 
     if depth <= 0:
         return 0.0
 
     return clamp(
-        100.0 * math.log1p(depth) / math.log1p(threshold),
+        100.0 * math.sqrt(depth / threshold),
+        0.0,
+        100.0
+    )
+
+
+def absolute_liquidity_score(volume, quote):
+    """Conservative absolute-volume score; thresholds are heuristics."""
+    volume = max(0.0, num(volume))
+    q = quote_group(quote)
+    threshold = 50_000_000_000.0 if q == "rls" else 500_000.0
+
+    if volume <= 0:
+        return 0.0
+
+    return clamp(
+        100.0 * math.sqrt(volume / threshold),
         0.0,
         100.0
     )
@@ -682,13 +698,31 @@ def analyse_multiday(
     score = clamp(score, 0, 100)
     score_cap_reasons = []
 
-    if h4["trend"] < 45 and score > 55:
-        score = 55
-        score_cap_reasons.append("سقف امتیاز به‌علت ضعف روند ۴ ساعته")
+    # Weak trend alignment is penalized before liquidity can dominate the rank.
+    trend_penalty = (
+        max(0.0, 50.0 - h4["trend"]) * 0.35
+        + max(0.0, 50.0 - d1["trend"]) * 0.25
+        + max(0.0, 40.0 - h1["trend"]) * 0.20
+    )
+    score = clamp(score - trend_penalty, 0, 100)
 
-    if d1["trend"] < 40 and score > 58:
-        score = 58
-        score_cap_reasons.append("سقف امتیاز به‌علت ضعف روند روزانه")
+    if h4["trend"] < 40 and score > 42:
+        score = 42
+        score_cap_reasons.append("سقف امتیاز به‌علت روند نزولی قوی ۴ ساعته")
+    elif h4["trend"] < 50 and score > 48:
+        score = 48
+        score_cap_reasons.append("سقف امتیاز به‌علت تأیید نشدن روند ۴ ساعته")
+
+    if d1["trend"] < 40 and score > 44:
+        score = 44
+        score_cap_reasons.append("سقف امتیاز به‌علت روند نزولی روزانه")
+    elif d1["trend"] < 50 and score > 50:
+        score = 50
+        score_cap_reasons.append("سقف امتیاز به‌علت تأیید نشدن روند روزانه")
+
+    if h1["trend"] < 30 and score > 44:
+        score = 44
+        score_cap_reasons.append("سقف امتیاز به‌علت ضعف روند یک‌ساعته")
 
     if risk_control < 25 and score > 35:
         score = 35
@@ -740,7 +774,9 @@ def analyse_multiday(
         (target1 / entry_high - 1) * 100
     )
 
-    reasons = []
+    reasons = [
+        "درصد هدف، فاصله محاسباتی تا هدف اول است و پیش‌بینی/احتمال سود نیست"
+    ]
 
     if h4["trend"] >= 65:
         reasons.append("روند چهار ساعته صعودی")
@@ -782,17 +818,39 @@ def analyse_multiday(
 
     reasons.extend(score_cap_reasons)
 
+    if h4["trend"] < 55:
+        reasons.append("هشدار: روند ۴ ساعته هنوز تأیید صعودی ندارد")
+    if d1["trend"] < 55:
+        reasons.append("هشدار: روند روزانه هنوز تأیید صعودی ندارد")
+    if h1["trend"] < 40:
+        reasons.append("هشدار: روند یک‌ساعته ضعیف است")
+    if spread_pct >= 0.40:
+        reasons.append("ورود به‌علت اسپرد بالا مناسب نیست")
+
+    entry_ready = bool(
+        h4["trend"] >= 60
+        and d1["trend"] >= 55
+        and h1["trend"] >= 40
+        and 40 <= h1["rsi"] <= 72
+        and volume_ratio >= 0.80
+        and spread_pct < 0.40
+        and risk_control >= 55
+        and depth_score >= 35
+    )
+
+    if entry_ready:
+        entry_status = "آماده بررسی ورود"
+    elif h4["trend"] >= 50 and d1["trend"] >= 45:
+        entry_status = "در انتظار تأیید روند"
+    else:
+        entry_status = "فعلاً نامناسب برای ورود"
+
     if not reasons:
         reasons.append("نشانه صعودی کافی مشاهده نشد")
 
-    if (
-        score >= 78
-        and risk_control >= 70
-        and h4["trend"] >= 60
-        and d1["trend"] >= 60
-    ):
+    if entry_ready and score >= 78 and risk_control >= 70:
         confidence = "بالا"
-    elif score >= 65 and risk_control >= 50:
+    elif entry_ready and score >= 62 and risk_control >= 55:
         confidence = "متوسط"
     else:
         confidence = "پایین"
@@ -801,7 +859,11 @@ def analyse_multiday(
         "symbol": symbol,
         "price": round(price, 8),
         "score": round(score, 1),
+        "attractiveness_score": round(score, 1),
+        "entry_ready": entry_ready,
+        "entry_status": entry_status,
         "expected_pct": round(expected_pct, 2),
+        "target1_distance_pct": round(expected_pct, 2),
         "risk_pct": round(risk_pct, 2),
         "entry_low": round(entry_low, 8),
         "entry_high": round(entry_high, 8),
@@ -960,7 +1022,7 @@ async def scan_once():
     failures = []
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/4.1.2"},
+        headers={"User-Agent": "NobitexRadar/4.1.3"},
         limits=httpx.Limits(
             max_connections=10,
             max_keepalive_connections=5
@@ -1007,11 +1069,22 @@ async def scan_once():
             for key, value in active
         ]
 
-        liquidity_scores = percentile_score_map(
+        liquidity_relative = percentile_score_map(
             liquidity_items,
             lambda x: x.get("volumeDst"),
             floor=20
         )
+        liquidity_scores = {}
+        for key, value in active:
+            quote = market_parts(key)[1]
+            relative = liquidity_relative.get(key, 0.0)
+            absolute = absolute_liquidity_score(
+                value.get("volumeDst"), quote
+            )
+            liquidity_scores[key] = round(
+                clamp(relative * 0.55 + absolute * 0.45, 0, 100),
+                1
+            )
 
         books_data = await get_json(
             client,
@@ -1492,6 +1565,27 @@ async def signals(
             if item.get("fundamental") is not None
             else "estimated_trading_activity"
         )
+        h1_trend = num(item.get("trend_1h"))
+        h4_trend = num(item.get("trend_4h"))
+        d1_trend = num(item.get("trend_1d"))
+        item["attractiveness_score"] = item.get("score")
+        item["target1_distance_pct"] = item.get("expected_pct")
+        item["entry_ready"] = bool(
+            h4_trend >= 60
+            and d1_trend >= 55
+            and h1_trend >= 40
+            and 40 <= num(item.get("rsi")) <= 72
+            and num(item.get("volume_ratio")) >= 0.80
+            and num(item.get("spread_pct"), 100.0) < 0.40
+            and num(item.get("risk_control")) >= 55
+            and num(item.get("depth_score")) >= 35
+        )
+        if item["entry_ready"]:
+            item["entry_status"] = "آماده بررسی ورود"
+        elif h4_trend >= 50 and d1_trend >= 45:
+            item["entry_status"] = "در انتظار تأیید روند"
+        else:
+            item["entry_status"] = "فعلاً نامناسب برای ورود"
 
         output.append(item)
 
