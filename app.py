@@ -18,7 +18,7 @@ DB_PATH = os.getenv("RADAR_DB", "radar.db")
 SCAN_INTERVAL = max(600, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
 
 MAX_CANDIDATES = 20
-VERSION = "4.1.3"
+VERSION = "4.1.4"
 fundamental_diagnostic = {
     "status": "not_checked",
     "http_status": None,
@@ -1022,7 +1022,7 @@ async def scan_once():
     failures = []
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/4.1.3"},
+        headers={"User-Agent": "NobitexRadar/4.1.4"},
         limits=httpx.Limits(
             max_connections=10,
             max_keepalive_connections=5
@@ -1266,6 +1266,21 @@ async def scan_once():
                 signals.append(result)
 
         signals.sort(
+            key=lambda x: x["score"],
+            reverse=True
+        )
+
+        # هر دارایی فقط یک‌بار نمایش داده شود؛ بهترین بازار معاملاتی حفظ می‌شود.
+        best_by_base = {}
+        for item in signals:
+            base = str(item.get("symbol", "")).split("-", 1)[0].upper()
+            if not base:
+                continue
+            current = best_by_base.get(base)
+            if current is None or num(item.get("score")) > num(current.get("score")):
+                best_by_base[base] = item
+        signals = sorted(
+            best_by_base.values(),
             key=lambda x: x["score"],
             reverse=True
         )
@@ -1570,15 +1585,17 @@ async def signals(
         d1_trend = num(item.get("trend_1d"))
         item["attractiveness_score"] = item.get("score")
         item["target1_distance_pct"] = item.get("expected_pct")
+        # تأیید ورود محافظه‌کارانه‌تر؛ امتیاز بالا به‌تنهایی کافی نیست.
         item["entry_ready"] = bool(
-            h4_trend >= 60
-            and d1_trend >= 55
-            and h1_trend >= 40
-            and 40 <= num(item.get("rsi")) <= 72
-            and num(item.get("volume_ratio")) >= 0.80
-            and num(item.get("spread_pct"), 100.0) < 0.40
-            and num(item.get("risk_control")) >= 55
-            and num(item.get("depth_score")) >= 35
+            h4_trend >= 65
+            and d1_trend >= 60
+            and h1_trend >= 50
+            and 45 <= num(item.get("rsi")) <= 68
+            and num(item.get("volume_ratio")) >= 1.15
+            and num(item.get("spread_pct"), 100.0) < 0.25
+            and num(item.get("risk_control")) >= 65
+            and num(item.get("depth_score")) >= 45
+            and num(item.get("change24")) >= -1.0
         )
         if item["entry_ready"]:
             item["entry_status"] = "آماده بررسی ورود"
