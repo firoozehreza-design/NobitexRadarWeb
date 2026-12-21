@@ -18,7 +18,7 @@ DB_PATH = os.getenv("RADAR_DB", "radar.db")
 SCAN_INTERVAL = max(600, int(os.getenv("SCAN_INTERVAL_SECONDS", "600")))
 
 MAX_CANDIDATES = 20
-VERSION = "4.1.4"
+VERSION = "4.1.5"
 fundamental_diagnostic = {
     "status": "not_checked",
     "http_status": None,
@@ -1504,7 +1504,7 @@ async def manual_scan():
 async def signals(
     min_score: float = 0,
     quote: Optional[str] = None,
-    limit: int = 10
+    limit: int = 20
 ):
     con = db()
 
@@ -1541,8 +1541,25 @@ async def signals(
             query += " AND UPPER(quote)=UPPER(?)"
             args.append(quote)
 
+        count_query = """
+        SELECT COUNT(*) FROM scans
+        WHERE ts=? AND score>=?
+        """
+        count_args = [ts, min_score]
+
+        if quote:
+            count_query += " AND UPPER(quote)=UPPER(?)"
+            count_args.append(quote)
+
+        total_available = con.execute(
+            count_query,
+            count_args
+        ).fetchone()[0]
+
+        # حداکثر ۲۰ نامزد هر اسکن؛ مقدار پیش‌فرض همه تحلیل‌های موجود را نشان می‌دهد.
+        safe_limit = max(1, min(MAX_CANDIDATES, int(limit)))
         query += " ORDER BY score DESC LIMIT ?"
-        args.append(max(1, min(10, limit)))
+        args.append(safe_limit)
 
         rows = con.execute(
             query,
@@ -1606,8 +1623,14 @@ async def signals(
 
         output.append(item)
 
+    ready_count = sum(1 for item in output if item.get("entry_ready"))
     return {
         "timestamp": ts,
+        "total_available": total_available,
+        "returned": len(output),
+        "limit": safe_limit,
+        "entry_ready_count": ready_count,
+        "entry_not_ready_count": len(output) - ready_count,
         "signals": output
     }
 
