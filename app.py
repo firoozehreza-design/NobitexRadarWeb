@@ -78,6 +78,8 @@ def db():
       rsi REAL,
       change24 REAL,
       change30m REAL,
+      change6h REAL,
+      spread_pct REAL DEFAULT 0,
       volume_ratio REAL,
       trend_1h REAL DEFAULT 50,
       trend_4h REAL DEFAULT 50,
@@ -100,6 +102,8 @@ def db():
         "rsi": "REAL",
         "change24": "REAL",
         "change30m": "REAL",
+        "change6h": "REAL",
+        "spread_pct": "REAL DEFAULT 0",
         "volume_ratio": "REAL",
         "trend_1h": "REAL DEFAULT 50",
         "trend_4h": "REAL DEFAULT 50",
@@ -297,6 +301,7 @@ def parse_orderbook(data):
         return {
             "score": 0.0,
             "depth": 0.0,
+            "spread_pct": 100.0,
             "available": False
         }
 
@@ -320,10 +325,12 @@ def parse_orderbook(data):
         }
 
     imbalance = (buy_depth - sell_depth) / total
+    spread_pct = (best_ask - best_bid) / mid * 100.0
 
     return {
         "score": 50.0,
         "depth": round(total, 2),
+        "spread_pct": round(spread_pct, 4),
         "imbalance": round(imbalance, 4),
         "available": True
     }
@@ -339,8 +346,6 @@ async def get_candles(client, symbol, resolution, countback=220):
         "countback": countback
     }
 
-    # تمام درخواست‌های OHLC از یک صف عبور می‌کنند.
-    # فاصله شروع درخواست‌ها حداقل ۱.۱ ثانیه است.
     async with ohlc_lock:
         wait = max(
             0.0,
@@ -397,8 +402,11 @@ async def get_candles(client, symbol, resolution, countback=220):
         ):
             rows.append((c, h, low, v))
 
-    if len(rows) < 60:
-        return None, "کندل معتبر کافی نیست"
+    # آخرین کندل ممکن است هنوز در حال تشکیل باشد؛ آن را حذف می‌کنیم.
+    if len(rows) < 61:
+        return None, "برای حذف کندل جاری، کندل بسته‌شده کافی نیست"
+
+    rows = rows[:-1]
 
     return {
         "c": [x[0] for x in rows],
@@ -440,7 +448,11 @@ def timeframe_metrics(candles):
         else 0
     )
 
-    recent_vol = sum(v[-20:]) / max(1, len(v[-20:]))
+    previous_volumes = v[-21:-1]
+    recent_vol = (
+        sum(previous_volumes) / len(previous_volumes)
+        if previous_volumes else 0.0
+    )
     volume_ratio = v[-1] / recent_vol if recent_vol > 0 else 1.0
 
     ranges = []
@@ -497,7 +509,6 @@ def analyse_multiday(
 
     price = h1["price"]
 
-    # قیمت آخرین کندل تایم‌فریم‌ها باید نزدیک باشد.
     if price <= 0 or h4["price"] <= 0 or d1["price"] <= 0:
         return None
 
@@ -506,7 +517,6 @@ def analyse_multiday(
     if difference > 5:
         return None
 
-    # ساختار بازار بر پایه حمایت و مقاومت ۴ ساعته
     recent_highs = h4["highs"][-30:-1]
     recent_lows = h4["lows"][-30:-1]
 
@@ -541,7 +551,6 @@ def analyse_multiday(
 
     structure = clamp(structure, 0, 100)
 
-    # مومنتوم یک‌ساعته؛ از جهش‌های غیرعادی امتیاز کم می‌شود.
     momentum = 50 + clamp(h1["ret6"] * 3, -20, 20)
 
     if h1["ret6"] > 8:
@@ -563,6 +572,7 @@ def analyse_multiday(
     )
 
     depth = num(book.get("depth"))
+    spread_pct = num(book.get("spread_pct"), 100.0)
     depth_score = num(book.get("score"))
 
     interest_local = clamp(
@@ -584,19 +594,18 @@ def analyse_multiday(
     else:
         interest = interest_local
 
-    # کنترل ریسک بر پایه ATR چهار ساعته
     atr_pct = h4["atr_pct"]
 
     risk_control = clamp(
         100
         - max(0, atr_pct - 2) * 8
         - max(0, 35 - liquidity_score) * 0.5
-        - max(0, 35 - depth_score) * 0.5,
+        - max(0, 35 - depth_score) * 0.5
+        - max(0, spread_pct - 0.15) * 18,
         0,
         100
     )
 
-    # افت شدید روزانه جریمه می‌شود.
     daily_change = num(stat.get("dayChange"))
 
     daily_penalty = 0.0
@@ -604,29 +613,32 @@ def analyse_multiday(
     if daily_change < -12:
         daily_penalty = min(18, abs(daily_change + 12) * 1.5)
 
-    # روند چندروزه وزن اصلی امتیاز است.
     score = (
-        h4["trend"] * 0.30
-        + d1["trend"] * 0.20
-        + structure * 0.15
-        + momentum * 0.10
-        + volume_score * 0.10
+        h4["trend"] * 0.28
+        + d1["trend"] * 0.18
+        + structure * 0.14
+        + momentum * 0.09
+        + volume_score * 0.09
         + liquidity_score * 0.05
         + depth_score * 0.05
         + interest * 0.05
+        + risk_control * 0.07
         - daily_penalty
     )
 
     score = clamp(score, 0, 100)
 
-    # جلوگیری از امتیاز بالای روندهای نزولی
     if h4["trend"] < 45:
         score = min(score, 55)
 
     if d1["trend"] < 40:
         score = min(score, 58)
 
-    # ورود نزدیک قیمت و بر اساس ATR چهار ساعته
+    if risk_control < 25:
+        score = min(score, 35)
+    elif risk_control < 50:
+        score = min(score, 55)
+
     atr = h4["atr"]
 
     entry_low = max(price - atr * 0.30, price * 0.5)
@@ -682,11 +694,17 @@ def analyse_multiday(
     if not reasons:
         reasons.append("نشانه صعودی کافی مشاهده نشد")
 
-    confidence = (
-        "بالا" if score >= 78
-        else "متوسط" if score >= 65
-        else "پایین"
-    )
+    if (
+        score >= 78
+        and risk_control >= 70
+        and h4["trend"] >= 60
+        and d1["trend"] >= 60
+    ):
+        confidence = "بالا"
+    elif score >= 65 and risk_control >= 50:
+        confidence = "متوسط"
+    else:
+        confidence = "پایین"
 
     return {
         "symbol": symbol,
@@ -714,7 +732,10 @@ def analyse_multiday(
         "interest_score": round(interest, 1),
         "rsi": round(h1["rsi"], 1),
         "change24": round(daily_change, 2),
+        # برای سازگاری با نسخه قدیمی حفظ شده؛ مقدار واقعی ۶ ساعته است.
         "change30m": round(h1["ret6"], 2),
+        "change6h": round(h1["ret6"], 2),
+        "spread_pct": round(spread_pct, 4),
         "volume_ratio": round(h1["volume_ratio"], 2),
         "trend_1h": round(h1["trend"], 1),
         "trend_4h": round(h4["trend"], 1),
@@ -798,7 +819,7 @@ async def scan_once():
     failures = []
 
     async with httpx.AsyncClient(
-        headers={"User-Agent": "NobitexRadar/4.0"},
+        headers={"User-Agent": "NobitexRadar/4.1"},
         limits=httpx.Limits(
             max_connections=10,
             max_keepalive_connections=5
@@ -905,7 +926,6 @@ async def scan_once():
             else:
                 book["score"] = 0.0
 
-        # غربال اولیه بازارها؛ فقط ۲۰ بازار به تحلیل سنگین می‌روند.
         candidates = []
 
         for key, stat in active:
@@ -932,9 +952,6 @@ async def scan_once():
 
         signals = []
 
-        # هر بازار سه درخواست کندل دارد:
-        # ۱ ساعت، ۴ ساعت و روزانه.
-        # صف مشترک، فاصله درخواست‌ها را کنترل می‌کند.
         for _, key, stat in candidates:
             parts = market_parts(key)
 
@@ -1023,11 +1040,11 @@ async def scan_once():
                     stop,target1,target2,confidence,reasons,
                     technical,fundamental,liquidity,depth_score,
                     orderbook_depth,interest_score,rsi,change24,
-                    change30m,volume_ratio,trend_1h,trend_4h,
+                    change30m,change6h,spread_pct,volume_ratio,trend_1h,trend_4h,
                     trend_1d,structure_score,risk_control,daily_change
                 )
                 VALUES(
-                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                 )
                 """, (
                     started,
@@ -1057,6 +1074,8 @@ async def scan_once():
                     item["rsi"],
                     item["change24"],
                     item["change30m"],
+                    item["change6h"],
+                    item["spread_pct"],
                     item["volume_ratio"],
                     item["trend_1h"],
                     item["trend_4h"],
@@ -1158,7 +1177,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Nobitex Radar Pro",
-    version="4.0.0",
+    version="4.1.0",
     lifespan=lifespan
 )
 
@@ -1178,7 +1197,7 @@ async def home():
 async def health():
     return {
         "ok": True,
-        "version": "4.0.0"
+        "version": "4.1.0"
     }
 
 
@@ -1243,7 +1262,7 @@ async def signals(
             stop,target1,target2,confidence,reasons,
             technical,fundamental,liquidity,depth_score,
             orderbook_depth,interest_score,rsi,change24,
-            change30m,volume_ratio,trend_1h,trend_4h,
+            change30m,change6h,spread_pct,volume_ratio,trend_1h,trend_4h,
             trend_1d,structure_score,risk_control,daily_change
         FROM scans
         WHERE ts=? AND score>=?
@@ -1272,8 +1291,8 @@ async def signals(
         "stop", "target1", "target2", "confidence", "reasons",
         "technical", "fundamental", "liquidity", "depth_score",
         "orderbook_depth", "interest_score", "rsi", "change24",
-        "change30m", "volume_ratio", "trend_1h", "trend_4h",
-        "trend_1d", "structure_score", "risk_control",
+        "change30m", "change6h", "spread_pct", "volume_ratio",
+        "trend_1h", "trend_4h", "trend_1d", "structure_score", "risk_control",
         "daily_change"
     ]
 
